@@ -208,7 +208,7 @@ async def load_index(projectName: str) -> bool:
     try:
         result = await swift_service.send_request("is_available", {"projectName": projectName})
         logger.error(f"Request sent successfully: {result}")
-        return result
+        return result["value"]["available"]
     except Exception as e:
         logger.error(f"Failed to load index for project '{projectName}': {str(e)}")
         raise ToolError(f"Failed to load index for project '{projectName}': {str(e)}")
