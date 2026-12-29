@@ -737,11 +737,14 @@ async def main():
     except Exception as e:
         assert "Store path not found" in str(e), e
     print("READY", server.swift_service.swift_process.pid, server.swift_service._directory.path, flush=True)
+    if await asyncio.to_thread(sys.stdin.readline):
+        server.swift_service._directory.release()
     await asyncio.to_thread(sys.stdin.read)
 asyncio.run(main())
 """
 
-    async def assertEndsWithTheServer(self, end):
+    def start(self):
+        """A server process with a running service: the process, the service's pid and the directory."""
         process = subprocess.Popen([sys.executable, "-c", self.CODE], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.stdin.close)
@@ -752,16 +755,20 @@ asyncio.run(main())
                 break
         _, pid, directory = line.decode().split()
         self.assertTrue(os.path.exists(os.path.join(directory, "service.sock")))
+        return process, int(pid), directory
+
+    async def assertEndsWithTheServer(self, end):
+        process, pid, directory = self.start()
         end(process)
 
         def service_is_gone():
             try:
-                os.kill(int(pid), 0)
+                os.kill(pid, 0)
             except ProcessLookupError:
                 return True
         self.assertTrue(await until(lambda: process.poll() is not None), "the server still runs")
         if not await until(service_is_gone):
-            os.kill(int(pid), signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)
             self.fail("the service outlived its server")
         self.assertTrue(await until(lambda: not os.path.exists(directory)), "the directory is still there")
 
@@ -776,6 +783,15 @@ asyncio.run(main())
 
     async def test_o4_end_of_input(self):
         await self.assertEndsWithTheServer(lambda process: process.stdin.close())
+
+    async def test_o4_directory_stays_while_the_service_could_still_write(self):
+        process, _, directory = self.start()
+        process.stdin.write(b"release\n")  # now only the service still holds the link
+        process.stdin.flush()
+        await asyncio.sleep(0.5)
+        self.assertTrue(os.path.exists(directory), "removed under a living service")
+        process.kill()
+        self.assertTrue(await until(lambda: not os.path.exists(directory)), "the directory is still there")
 
 
 if __name__ == "__main__":
