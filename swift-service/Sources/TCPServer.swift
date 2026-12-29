@@ -1,9 +1,69 @@
 import Foundation
 import IndexStoreDB
 
+// MARK: - Request framing
+
+/// Cuts the byte stream of one connection into request lines, however the bytes are split across reads.
+struct LineFramer {
+    enum Frame {
+        /// A complete line without its newline.
+        case line(Data)
+        /// Reported once, as soon as a line exceeds the limit; the rest of that line is skipped.
+        case tooLong
+    }
+
+    static let newline = UInt8(ascii: "\n")
+
+    private let limit: Int
+    private var pending = Data()
+    private var isSkipping = false
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Takes the next bytes and returns the frames they complete, in arrival order.
+    mutating func append(_ bytes: ArraySlice<UInt8>) -> [Frame] {
+        var frames: [Frame] = []
+        var rest = bytes
+        while let end = rest.firstIndex(of: Self.newline) {
+            collect(rest[..<end], into: &frames)
+            if !isSkipping {
+                frames.append(.line(pending))
+            }
+            pending = Data()
+            isSkipping = false
+            rest = rest[(end + 1)...]
+        }
+        collect(rest, into: &frames)
+        return frames
+    }
+
+    private mutating func collect(_ part: ArraySlice<UInt8>, into frames: inout [Frame]) {
+        guard !isSkipping else { return }
+        if pending.count + part.count > limit {
+            pending = Data()
+            isSkipping = true
+            frames.append(.tooLong)
+        } else {
+            pending.append(contentsOf: part)
+        }
+    }
+}
+
+/// The part of a request that is enough to address an error answer.
+private struct RequestID: Decodable {
+    let id: String
+}
+
 // MARK: - Server written in Swift that listens for MCP requests and responds with MCP responses
 
 class TCPServer {
+    /// Longest accepted request line, without its newline. Real requests hold a path (at most 1024 bytes
+    /// on macOS), a USR or a search pattern, so 1 MiB is far above any of them and still bounds the
+    /// memory that one connection can take.
+    static let maxRequestBytes = 1 << 20
+
     private let symbolProvider: SymbolProvider
     private let port: UInt16
     
@@ -23,7 +83,8 @@ class TCPServer {
         dispatchMain()
     }
     
-    private func runServer() {
+    /// Accept loop; never returns once listening. Internal so that tests can run it off the main thread.
+    func runServer() {
         guard let serverSocket = createServerSocket() else {
             print("Failed to create server socket")
             return
@@ -99,43 +160,103 @@ class TCPServer {
     }
     
     private func handleClient(_ clientSocket: Int32) {
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        
+        defer { close(clientSocket) }
+
+        // Writing to a client that has gone away must fail with EPIPE. The default, SIGPIPE, ends the
+        // process and with it the loaded index. The call fails if the client is already gone.
+        var noSigPipe: Int32 = 1
+        guard setsockopt(
+            clientSocket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)
+        ) == 0 else {
+            print("Client disconnected")
+            return
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var framer = LineFramer(limit: Self.maxRequestBytes)
+
         while true {
             let bytesRead = read(clientSocket, &buffer, buffer.count)
-            
+
+            if bytesRead < 0 && errno == EINTR {
+                continue
+            }
             if bytesRead <= 0 {
                 print("Client disconnected")
-                break
+                return
             }
-            
+
             print("Bytes read: \(bytesRead)")
-            let data = Data(bytes: buffer, count: bytesRead)
-            print("Received raw data: \(String(data: data, encoding: .utf8) ?? "Invalid data")")
-            
-            if let request = try? JSONDecoder().decode(MCPRequest.self, from: data) {
-                let response = handleRequest(request)
-                
-                if let responseData = try? JSONEncoder().encode(response) {
-                    _ = responseData.withUnsafeBytes { ptr in
-                        write(clientSocket, ptr.baseAddress, responseData.count)
-                    }
-                    // Add newline for message framing
-                    _ = "\n".data(using: .utf8)!.withUnsafeBytes { ptr in
-                        write(clientSocket, ptr.baseAddress, 1)
-                    }
-                    print("=== Response Sent === size: \(responseData.count)")
-                } else {
-                    print("Failed to encode response")
+            for frame in framer.append(buffer[..<bytesRead]) {
+                guard send(answer(to: frame), to: clientSocket) else {
+                    return
                 }
-            } else {
-                print("Failed to decode request")
             }
         }
-        
-        close(clientSocket)
     }
-    
+
+    /// Every frame gets exactly one answer, so a client never waits for a request that was not understood.
+    private func answer(to frame: LineFramer.Frame) -> MCPResponse {
+        switch frame {
+        case .line(let data):
+            print("Received raw data: \(String(data: data, encoding: .utf8) ?? "Invalid data")")
+            if let request = try? JSONDecoder().decode(MCPRequest.self, from: data) {
+                return handleRequest(request)
+            }
+            print("Failed to decode request")
+            let id = (try? JSONDecoder().decode(RequestID.self, from: data))?.id
+            return rejection(id: id, "Invalid request")
+        case .tooLong:
+            print("Request exceeds \(Self.maxRequestBytes) bytes")
+            return rejection(id: nil, "Request too large, limit is \(Self.maxRequestBytes) bytes")
+        }
+    }
+
+    /// Error answer for a request that could not be read; `id` is empty if the request's own is unknown.
+    private func rejection(id: String?, _ message: String) -> MCPResponse {
+        return MCPResponse(
+            id: id ?? "",
+            result: .status(ServiceStatus(available: false, error: message)),
+            error: message
+        )
+    }
+
+    /// Sends one answer line. After false the line may be incomplete and the connection has to be closed.
+    private func send(_ response: MCPResponse, to clientSocket: Int32) -> Bool {
+        guard var line = try? JSONEncoder().encode(response) else {
+            print("Failed to encode response")
+            return false
+        }
+        let size = line.count
+        // Add newline for message framing
+        line.append(LineFramer.newline)
+        guard Self.writeFully(line, using: { write(clientSocket, $0, $1) }) else {
+            print("Failed to send response")
+            return false
+        }
+        print("=== Response Sent === size: \(size)")
+        return true
+    }
+
+    /// Writes all of `data`, continuing after short writes and `EINTR`.
+    /// `write` has the contract of the system call: bytes taken, or -1 with `errno` set.
+    /// Returns false on any other failure; part of the data may be out by then, so the caller has to
+    /// close the connection.
+    static func writeFully(_ data: Data, using write: (UnsafeRawPointer, Int) -> Int) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let written = write(bytes.baseAddress! + offset, bytes.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written == 0 || errno != EINTR {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
     func handleRequest(_ request: MCPRequest) -> MCPResponse {
         print("Received request: \(request)")
         switch request.method {
