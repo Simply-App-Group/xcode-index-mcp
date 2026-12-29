@@ -4,14 +4,13 @@ import logging
 from logging.handlers import TimedRotatingFileHandler
 import subprocess
 from typing import Dict, List, Optional, Any, Union
-from mcp.server.fastmcp import FastMCP
-from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData, INTERNAL_ERROR, INVALID_PARAMS
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 import os
 import signal
 import atexit
 
-mcp = FastMCP("xcode-index-mcp", instructions="""
+mcp = MCPServer("xcode-index-mcp", instructions="""
 This tool helps you browse and search through Xcode's project index store, which contains information about symbols in your codebase.
 
 It only works on Xcode projects by loading an index file produced by Xcode in the Derived Data folder.
@@ -150,12 +149,7 @@ class SwiftService:
                 self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
                 logger.info("Connected to Swift service")
             except Exception as e:
-                raise McpError(
-                    ErrorData(
-                        code=INTERNAL_ERROR,
-                        message=f"Failed to connect to Swift service: {str(e)}"
-                    )
-                )
+                raise ToolError(f"Failed to connect to Swift service: {str(e)}")
 
     async def ensure_connected(self):
         """Ensure the service is started and connected."""
@@ -183,41 +177,21 @@ class SwiftService:
             
             if "error" in response and response["error"]:
                 logger.error(f"Swift service error: {response['error']}")
-                raise McpError(
-                    ErrorData(
-                        code=INTERNAL_ERROR,
-                        message=str(response["error"])
-                    )
-                )
+                raise ToolError(str(response["error"]))
 
             result = response["result"]
             if isinstance(result, dict) and "error" in result:
                 logger.error(f"Swift service error in result: {result['error']}")
-                raise McpError(
-                    ErrorData(
-                        code=INVALID_PARAMS,
-                        message=str(result["error"])
-                    )
-                )
+                raise ToolError(str(result["error"]))
 
             return result
 
         except json.JSONDecodeError as e:
             logger.error(f"Failed to decode Swift service response: {str(e)}")
-            raise McpError(
-                ErrorData(
-                    code=INTERNAL_ERROR,
-                    message=f"Failed to decode Swift service response: {str(e)}"
-                )
-            )
+            raise ToolError(f"Failed to decode Swift service response: {str(e)}")
         except Exception as e:
             logger.error(f"Swift service error: {str(e)}")
-            raise McpError(
-                ErrorData(
-                    code=INTERNAL_ERROR,
-                    message=f"Swift service error: {str(e)}"
-                )
-            )
+            raise ToolError(f"Swift service error: {str(e)}")
 
 @mcp.tool()
 async def load_index(projectName: str) -> bool:
@@ -237,12 +211,7 @@ async def load_index(projectName: str) -> bool:
         return result
     except Exception as e:
         logger.error(f"Failed to load index for project '{projectName}': {str(e)}")
-        raise McpError(
-            ErrorData(
-                code=INTERNAL_ERROR,
-                message=f"Failed to load index for project '{projectName}': {str(e)}"
-            )
-        )
+        raise ToolError(f"Failed to load index for project '{projectName}': {str(e)}")
 
 @mcp.tool()
 async def symbol_occurrences(filePath: str, lineNumber: int) -> Dict[str, Any]:
@@ -258,12 +227,7 @@ async def symbol_occurrences(filePath: str, lineNumber: int) -> Dict[str, Any]:
     """
     try:
         if not isinstance(lineNumber, int) or lineNumber < 1:
-            raise McpError(
-                ErrorData(
-                    code=INVALID_PARAMS,
-                    message="lineNumber must be a positive integer"
-                )
-            )
+            raise ToolError("lineNumber must be a positive integer")
 
         params = {
             "filePath": str(filePath),
@@ -271,15 +235,10 @@ async def symbol_occurrences(filePath: str, lineNumber: int) -> Dict[str, Any]:
         }
         return await swift_service.send_request("symbol_occurrences", params)
 
-    except McpError:
+    except ToolError:
         raise
     except Exception as e:
-        raise McpError(
-            ErrorData(
-                code=INTERNAL_ERROR,
-                message=f"Failed to get symbol occurrences: {str(e)}"
-            )
-        )
+        raise ToolError(f"Failed to get symbol occurrences: {str(e)}")
 
 @mcp.tool()
 async def get_occurrences(usr: str, roles: List[str]) -> Dict[str, Any]:
@@ -297,12 +256,7 @@ async def get_occurrences(usr: str, roles: List[str]) -> Dict[str, Any]:
         valid_roles = ["reference", "definition"]
         invalid_roles = [role for role in roles if role not in valid_roles]
         if invalid_roles:
-            raise McpError(
-                ErrorData(
-                    code=INVALID_PARAMS,
-                    message=f"Invalid roles: {invalid_roles}. Must be one of: {valid_roles}"
-                )
-            )
+            raise ToolError(f"Invalid roles: {invalid_roles}. Must be one of: {valid_roles}")
 
         params = {
             "usr": str(usr),
@@ -310,15 +264,10 @@ async def get_occurrences(usr: str, roles: List[str]) -> Dict[str, Any]:
         }
         return await swift_service.send_request("get_occurrences", params)
 
-    except McpError:
+    except ToolError:
         raise
     except Exception as e:
-        raise McpError(
-            ErrorData(
-                code=INTERNAL_ERROR,
-                message=f"Failed to get symbol occurrences: {str(e)}"
-            )
-        )
+        raise ToolError(f"Failed to get symbol occurrences: {str(e)}")
 
 @mcp.tool()
 async def search_pattern(pattern: str, options: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -341,12 +290,7 @@ async def search_pattern(pattern: str, options: Optional[List[str]] = None) -> D
         if options:
             invalid_options = [opt for opt in options if opt not in valid_options]
             if invalid_options:
-                raise McpError(
-                    ErrorData(
-                        code=INVALID_PARAMS,
-                        message=f"Invalid options: {invalid_options}. Must be one of: {valid_options}"
-                    )
-                )
+                raise ToolError(f"Invalid options: {invalid_options}. Must be one of: {valid_options}")
 
         params = {"pattern": str(pattern)}
         if options:
@@ -354,15 +298,10 @@ async def search_pattern(pattern: str, options: Optional[List[str]] = None) -> D
             
         return await swift_service.send_request("search_pattern", params)
 
-    except McpError:
+    except ToolError:
         raise
     except Exception as e:
-        raise McpError(
-            ErrorData(
-                code=INTERNAL_ERROR,
-                message=f"Failed to search pattern: {str(e)}"
-            )
-        )
+        raise ToolError(f"Failed to search pattern: {str(e)}")
 
 def configure_logger(log_file_path):
     """
