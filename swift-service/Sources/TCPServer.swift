@@ -56,7 +56,7 @@ class TCPServer {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        addr.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
         
         let addrSize = socklen_t(MemoryLayout<sockaddr_in>.size)
         let bindResult = withUnsafePointer(to: addr) { ptr in
