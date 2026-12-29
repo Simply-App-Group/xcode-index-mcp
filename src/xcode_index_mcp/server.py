@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
@@ -55,7 +56,35 @@ log_dir = os.path.join(os.path.expanduser("~"), ".local", "state", "goose", "log
 os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, "xcode_index_mcp.log")
 
+# Longest answer line accepted from the Swift service. The largest answer measured on a real
+# project was 12.9 MB; the limit only bounds the memory one answer can take.
+RESPONSE_LIMIT_BYTES = 64 * 1024 * 1024
+# Time for a new Swift service process to accept a connection (measured: 0.03 s).
+START_TIMEOUT_SECONDS = 10
+# Time for one query, from writing the request to the end of the answer (measured: up to 0.6 s).
+QUERY_TIMEOUT_SECONDS = 30
+# Time to load an index. The service blocks while it scans the store ("up to 30 seconds").
+LOAD_TIMEOUT_SECONDS = 300
+
+LOAD_METHOD = "is_available"
+
+
+class SessionIntactError(ToolError):
+    """An error that leaves the session usable: the service itself reported it in a complete,
+    matching answer, or the request was refused before anything was sent."""
+
+
 class SwiftService:
+    """Channel to the Swift service.
+
+    Process, connection and loaded index form one session: they are created together and
+    discarded together. An exchange that fails in any way discards the whole session, so
+    neither a late byte nor abandoned work of the service can reach a later caller. Closing
+    only the socket is not enough: the service dies of SIGPIPE if it is still writing.
+
+    `_lock` guards the session: only `send_request` takes it, and the methods it calls run with
+    the lock held. `shutdown_now` and `_cleanup` run without it, at shutdown only.
+    """
     _instance = None
     _initialized = False
 
@@ -72,6 +101,15 @@ class SwiftService:
             self.reader: Optional[asyncio.StreamReader] = None
             self.writer: Optional[asyncio.StreamWriter] = None
             self.swift_process: Optional[subprocess.Popen] = None
+            self._lock = asyncio.Lock()
+            self._request_ids = itertools.count(1)
+            # Last project load_index loaded; survives the session, so a new one can load it again
+            self._project: Optional[str] = None
+            # Whether the service confirmed `_project` on the current connection
+            self._index_loaded = False
+            # A signal that arrives while a process is being created is handled right afterwards
+            self._spawning = False
+            self._pending_signal: Optional[int] = None
             SwiftService._initialized = True
             # Register cleanup on Python process exit
             atexit.register(self._cleanup)
@@ -93,105 +131,214 @@ class SwiftService:
                     pass
             self.swift_process = None
 
-    async def start(self):
-        """Start the Swift MCP service and connect to it."""
-        logger.info("Starting Swift service")
-        if self.swift_process is None:
-             # Set the PATH to include the directory containing the Swift executable
-            env = os.environ.copy()
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            relative_swift_executable_dir = "../../swift-service/.build/debug"
-            swift_executable_dir = os.path.abspath(os.path.join(script_dir, relative_swift_executable_dir))
-            env["PATH"] = f"{swift_executable_dir}:{env.get('PATH', '')}"
-            logger.info(f"Starting Swift service with executable at: {swift_executable_dir}")
+    def _spawn_process(self) -> subprocess.Popen:
+        """Start the Swift MCP service process."""
+        # Set the PATH to include the directory containing the Swift executable
+        env = os.environ.copy()
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        relative_swift_executable_dir = "../../swift-service/.build/debug"
+        swift_executable_dir = os.path.abspath(os.path.join(script_dir, relative_swift_executable_dir))
+        env["PATH"] = f"{swift_executable_dir}:{env.get('PATH', '')}"
+        logger.info(f"Starting Swift service with executable at: {swift_executable_dir}")
 
-            # Start the Swift MCP service with a new process group
-            self.swift_process = subprocess.Popen(
-                [
-                    "./IndexStoreMCPService",
-                ],
-                cwd=swift_executable_dir,  # Set the working directory
-                env=env,  # Pass the updated environment
-                preexec_fn=os.setpgrp  # Create new process group
-            )
-            
-            # Give the service a moment to start
-            await asyncio.sleep(2)
-            
-            # Connect to the service
-            await self.connect()
+        # Start the Swift MCP service with a new process group
+        return subprocess.Popen(
+            [
+                "./IndexStoreMCPService",
+            ],
+            cwd=swift_executable_dir,  # Set the working directory
+            env=env,  # Pass the updated environment
+            preexec_fn=os.setpgrp  # Create new process group
+        )
 
-    async def stop(self):
-        """Stop the Swift service and clean up connections."""
-        logger.info("Stopping Swift service")
+    def _discard_session(self):
+        """Drop connection, process and loaded index. Never awaits, so cancellation cannot interrupt it."""
         if self.writer:
-            self.writer.close()
-            await self.writer.wait_closed()
-        
-        if self.swift_process:
+            self.writer.transport.abort()
+        self.reader = None
+        self.writer = None
+        self._index_loaded = False
+
+        process = self.swift_process
+        if process is None:
+            return
+        if process.poll() is None:
+            logger.info(f"Killing Swift service process {process.pid}")
             try:
-                # Try to terminate the process group
-                os.killpg(os.getpgid(self.swift_process.pid), signal.SIGTERM)
-                # Wait a bit for graceful termination
-                self.swift_process.wait(timeout=2)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                # If process doesn't exist or doesn't terminate, try force kill
-                try:
-                    os.killpg(os.getpgid(self.swift_process.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                os.killpg(process.pid, signal.SIGKILL)  # the process leads its own group
+                process.wait(timeout=2)
+            except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired) as e:
+                logger.error(f"Killing Swift service process {process.pid}: {e!r}")
+        if process.poll() is not None:
             self.swift_process = None
 
-    async def connect(self):
-        """Connect to the Swift MCP service."""
-        if not self.reader or not self.writer:
-            try:
-                self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
-                logger.info("Connected to Swift service")
-            except Exception as e:
-                raise ToolError(f"Failed to connect to Swift service: {str(e)}")
+    def _session_is_usable(self) -> bool:
+        return (
+            self.swift_process is not None
+            and self.swift_process.poll() is None
+            and self.reader is not None
+            and self.writer is not None
+            and not self.writer.is_closing()
+            and not self.reader.at_eof()
+        )
 
-    async def ensure_connected(self):
-        """Ensure the service is started and connected."""
-        if self.swift_process is None:
-            await self.start()
-        elif not self.reader or not self.writer:
-            await self.connect()
+    async def _ensure_session(self):
+        """Keep the current session if it is alive, else start a process and connect to it."""
+        if self._session_is_usable():
+            return
+        self._discard_session()
+        if self.swift_process is not None:
+            raise ToolError("Failed to start Swift service: the previous process has not exited yet")
+
+        logger.info("Starting Swift service")
+        self._spawning = True
+        try:
+            self.swift_process = self._spawn_process()
+        finally:
+            self._spawning = False
+            if self._pending_signal is not None:
+                self.shutdown_now(self._pending_signal)
+        last_error = "no connection attempt finished"
+        try:
+            async with asyncio.timeout(START_TIMEOUT_SECONDS):
+                while True:
+                    if self.swift_process.poll() is not None:
+                        raise ToolError(
+                            "Failed to start Swift service: the process exited with status "
+                            f"{self.swift_process.returncode}")
+                    try:
+                        self.reader, self.writer = await asyncio.open_connection(
+                            self.host, self.port, limit=RESPONSE_LIMIT_BYTES)
+                        logger.info("Connected to Swift service")
+                        return
+                    except OSError as e:
+                        last_error = str(e)
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            raise ToolError(
+                f"Failed to connect to Swift service within {START_TIMEOUT_SECONDS} seconds: {last_error}")
+
+    def shutdown_now(self, signum: int):
+        """Kill the Swift service and leave the Python process. Called from the signal handler.
+
+        The handler interrupts the main thread at any point, also while it holds `_lock` or a lock
+        inside Popen. So this takes no lock, does not wait for the process and uses no asyncio.
+        """
+        if self._spawning:
+            # The process may exist already, but its pid is not known yet. _ensure_session calls again.
+            self._pending_signal = signum
+            return
+        try:
+            process = self.swift_process
+            if process is not None and process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)  # the process leads its own group
+                except (ProcessLookupError, PermissionError):
+                    pass  # it has already exited
+            logger.info(f"Received signal {signum}, Swift service shutdown complete")
+        finally:
+            os._exit(0)
 
     async def send_request(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Send a request to the Swift service and get the response."""
-        await self.ensure_connected()
-        logger.info(f"Sending request to swift service: {method}({params})")
+        """Send a request to the Swift service and get the response.
+
+        Returns the answer to exactly this request or raises ToolError. One request at a time;
+        further callers wait. A query needs a project that load_index has loaded before.
+        """
         try:
-            request = {
-                "id": str(id(params)),
-                "method": method,
-                "params": params
-            }
-
-            self.writer.write(json.dumps(request).encode() + b'\n')
-            await self.writer.drain()
-
-            response_data = await self.reader.readline()
-            response = json.loads(response_data.decode())
-            
-            if "error" in response and response["error"]:
-                logger.error(f"Swift service error: {response['error']}")
-                raise ToolError(str(response["error"]))
-
-            result = response["result"]
-            if isinstance(result, dict) and "error" in result:
-                logger.error(f"Swift service error in result: {result['error']}")
-                raise ToolError(str(result["error"]))
-
-            return result
-
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to decode Swift service response: {str(e)}")
-            raise ToolError(f"Failed to decode Swift service response: {str(e)}")
+            async with self._lock:
+                try:
+                    if method == LOAD_METHOD:
+                        return await self._load(params["projectName"])
+                    return await self._query(method, params)
+                except SessionIntactError:
+                    raise
+                except BaseException:  # includes cancellation of the calling task
+                    self._discard_session()
+                    raise
+        except ToolError as e:
+            logger.error(str(e))
+            raise
         except Exception as e:
             logger.error(f"Swift service error: {str(e)}")
             raise ToolError(f"Swift service error: {str(e)}")
+
+    async def _load(self, project: str) -> Dict[str, Any]:
+        """Load a project's index and remember the project for later sessions."""
+        # Forgotten until the outcome is known: after a timeout nobody can say which index the
+        # service holds, so queries must ask for load_index instead of using the earlier project.
+        previous, self._project, self._index_loaded = self._project, None, False
+        await self._ensure_session()
+        try:
+            result = await self._exchange(LOAD_METHOD, {"projectName": project}, LOAD_TIMEOUT_SECONDS)
+        except SessionIntactError:
+            self._project = previous
+            raise
+        if result["value"]["available"]:
+            self._project = project
+            self._index_loaded = True
+        else:
+            self._project = previous
+        return result
+
+    async def _query(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a query against the loaded index, loading it again first in a new session."""
+        if self._project is None:
+            raise SessionIntactError("No index is loaded. Call load_index with the project name first.")
+        await self._ensure_session()
+        if not self._index_loaded:
+            # The service answers queries without an index with an empty result, not an error
+            project = self._project
+            try:
+                await self._load(project)
+            except SessionIntactError as e:
+                raise SessionIntactError(
+                    f"The index for project '{project}' could not be loaded again after a restart of the "
+                    f"Swift service, call load_index: {e}")
+            finally:
+                self._project = project
+            if not self._index_loaded:
+                raise SessionIntactError(
+                    f"The index for project '{project}' is not available, call load_index.")
+        return await self._exchange(method, params, QUERY_TIMEOUT_SECONDS)
+
+    async def _exchange(self, method: str, params: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        """Write one request and read its answer. After any error but SessionIntactError the
+        connection is in an unknown state and the caller must discard the session."""
+        request_id = str(next(self._request_ids))
+        logger.info(f"Sending request to swift service: {method}({params})")
+        request = {
+            "id": request_id,
+            "method": method,
+            "params": params
+        }
+        try:
+            async with asyncio.timeout(timeout):
+                self.writer.write(json.dumps(request).encode() + b'\n')
+                await self.writer.drain()
+                line = await self.reader.readuntil(b'\n')
+        except TimeoutError:
+            raise ToolError(f"Swift service error: no answer to {method} within {timeout} seconds")
+        except asyncio.LimitOverrunError:
+            raise ToolError(
+                f"Swift service error: the answer to {method} is larger than the limit of "
+                f"{RESPONSE_LIMIT_BYTES} bytes. Use a narrower query.")
+        except asyncio.IncompleteReadError:
+            raise ToolError(f"Swift service error: the service closed the connection before it answered {method}")
+
+        try:
+            response = json.loads(line)
+        except ValueError as e:
+            raise ToolError(f"Failed to decode Swift service response: {str(e)}")
+        if not isinstance(response, dict) or response.get("id") != request_id:
+            raise ToolError(f"Swift service error: received an answer that does not belong to this {method} request")
+
+        if response.get("error"):
+            raise SessionIntactError(f"Swift service error: {response['error']}")
+        result = response["result"]
+        if isinstance(result, dict) and "error" in result:
+            raise SessionIntactError(f"Swift service error: {result['error']}")
+        return result
 
 @mcp.tool()
 async def load_index(projectName: str) -> bool:
@@ -350,10 +497,7 @@ swift_service = SwiftService()
 
 # Set up signal handlers for clean shutdown
 def handle_shutdown(signum, frame):
-    logger.info(f"Received signal {signum}, shutting down Swift service...")
-    asyncio.run(swift_service.stop())
-    logger.info("Swift service shutdown complete")
-    os._exit(0)
+    swift_service.shutdown_now(signum)
 
 signal.signal(signal.SIGTERM, handle_shutdown)
 signal.signal(signal.SIGINT, handle_shutdown)
