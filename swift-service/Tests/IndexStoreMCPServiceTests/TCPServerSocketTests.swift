@@ -1,22 +1,22 @@
 import XCTest
 @testable import IndexStoreMCPService
 
-/// Runs the real accept loop on a free loopback port and talks to it over real sockets.
+/// Runs the real accept loop on a socket of its own and talks to it over real connections.
 final class TCPServerSocketTests: XCTestCase {
 
     // MARK: - F1: one line is one request
 
     func testRequestLongerThanOneReadIsAnswered() throws {
-        let port = try startServer()
+        let path = startServer()
         for size in [1_100, 200_000] {
-            let client = try TestClient(port: port)
+            let client = try TestClient(path: path)
             try client.send(request(id: "long-\(size)", padding: size))
             try assertAnswer(client.readLine(), id: "long-\(size)")
         }
     }
 
     func testRequestSplitOverSeveralWritesIsAnsweredOnce() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         let bytes = Array(request(id: "split"))
         try client.send(Data(bytes[..<10]))
         usleep(100_000)
@@ -31,7 +31,7 @@ final class TCPServerSocketTests: XCTestCase {
     }
 
     func testSeveralRequestsInOneWriteAreAnsweredInOrder() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         try client.send(request(id: "a") + request(id: "b") + request(id: "c"))
         for id in ["a", "b", "c"] {
             try assertAnswer(client.readLine(), id: id)
@@ -39,7 +39,7 @@ final class TCPServerSocketTests: XCTestCase {
     }
 
     func testSmallRequestAnswerIsUnchangedOnTheWire() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         try client.send(Data(#"{"id": "7", "method": "is_available", "params": {"projectName": "P"}}"#.utf8) + newline)
         let line = try client.readLine()
         let expected = MCPResponse(id: "7", result: .status(ServiceStatus(available: true)), error: nil)
@@ -52,7 +52,7 @@ final class TCPServerSocketTests: XCTestCase {
     // MARK: - F2: size limit
 
     func testRequestOfExactlyTheLimitIsAnswered() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         let overhead = request(id: "max", padding: 0).count - 1
         let line = request(id: "max", padding: TCPServer.maxRequestBytes - overhead)
         XCTAssertEqual(line.count - 1, TCPServer.maxRequestBytes)
@@ -61,7 +61,7 @@ final class TCPServerSocketTests: XCTestCase {
     }
 
     func testLineOverTheLimitGetsOneErrorAnswerEvenWithoutNewline() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         try client.send(Data(repeating: UInt8(ascii: "x"), count: TCPServer.maxRequestBytes + 1))
         try assertError(client.readLine(), id: "", contains: "too large")
 
@@ -73,7 +73,7 @@ final class TCPServerSocketTests: XCTestCase {
     // MARK: - F3: undecodable lines
 
     func testUndecodableLineGetsErrorAnswerAndConnectionStaysUsable() throws {
-        let client = try TestClient(port: startServer())
+        let client = try TestClient(path: startServer())
         try client.send(Data("this is not json\n".utf8))
         try assertError(client.readLine(), id: "", contains: "Invalid request")
 
@@ -88,7 +88,7 @@ final class TCPServerSocketTests: XCTestCase {
 
     func testLargeAnswerReadSlowlyIsComplete() throws {
         let occurrences = 40_000
-        let client = try TestClient(port: startServer(occurrences: occurrences), receiveBuffer: 16 * 1024)
+        let client = try TestClient(path: startServer(occurrences: occurrences), receiveBuffer: 16 * 1024)
         try client.send(patternRequest(id: "big"))
         let line = try client.readLine(pauseEvery: 512 * 1024)
         XCTAssertGreaterThan(line.count, 4_000_000)
@@ -134,13 +134,13 @@ final class TCPServerSocketTests: XCTestCase {
     // MARK: - F5: disconnecting clients
 
     func testClientClosingDuringLargeAnswerLeavesOtherConnectionsWorking() throws {
-        let port = try startServer(occurrences: 40_000)
-        let bystander = try TestClient(port: port)
+        let path = startServer(occurrences: 40_000)
+        let bystander = try TestClient(path: path)
         try bystander.send(request(id: "before"))
         try assertAnswer(bystander.readLine(), id: "before")
 
         for _ in 0..<3 {
-            let leaving = try TestClient(port: port, receiveBuffer: 16 * 1024)
+            let leaving = try TestClient(path: path, receiveBuffer: 16 * 1024)
             try leaving.send(patternRequest(id: "abandoned"))
             // The first byte proves that the service is inside the write of the answer.
             try leaving.readSome()
@@ -150,16 +150,41 @@ final class TCPServerSocketTests: XCTestCase {
 
         try bystander.send(request(id: "bystander"))
         try assertAnswer(bystander.readLine(), id: "bystander")
-        let newcomer = try TestClient(port: port)
+        let newcomer = try TestClient(path: path)
         try newcomer.send(request(id: "newcomer"))
         try assertAnswer(newcomer.readLine(), id: "newcomer")
+    }
+
+    // MARK: - O1, O3: one service per address, and no service that does not listen
+
+    func testServerThatCannotListenReturns() throws {
+        let taken = startServer()
+        let client = try TestClient(path: taken)
+        for path in [taken, "/nonexistent/service.sock", "/tmp/" + String(repeating: "p", count: 200)] {
+            let returned = expectation(description: path)
+            Thread.detachNewThread {
+                TCPServer(socketPath: path, symbolProvider: MockSymbolProvider()).runServer()
+                returned.fulfill()
+            }
+            wait(for: [returned], timeout: 5)
+        }
+        // The service that already listens there is not affected, for old and new connections.
+        for client in [client, try TestClient(path: taken)] {
+            try client.send(request(id: "first"))
+            try assertAnswer(client.readLine(), id: "first")
+        }
+    }
+
+    func testSocketAddressTakesPathsUpToTheSystemLimit() {
+        XCTAssertNotNil(sockaddr_un(path: String(repeating: "p", count: 103)))
+        XCTAssertNil(sockaddr_un(path: String(repeating: "p", count: 104)))
     }
 
     // MARK: - Helpers
 
     private let newline = Data([0x0A])
 
-    private func startServer(occurrences: Int = 0) throws -> UInt16 {
+    private func startServer(occurrences: Int = 0) -> String {
         let provider = MockSymbolProvider()
         provider.findCanonicalOccurrencesResult = PatternSearchResults(
             occurrences: (0..<occurrences).map {
@@ -168,25 +193,16 @@ final class TCPServerSocketTests: XCTestCase {
             pattern: "p",
             searchOptions: []
         )
-        let port = try freePort()
-        let server = TCPServer(port: port, symbolProvider: provider)
+        let path = freePath()
+        let server = TCPServer(socketPath: path, symbolProvider: provider)
         Thread.detachNewThread { server.runServer() }
-        return port
+        return path
     }
 
-    /// Lets the kernel choose a free ephemeral port (49152 and up, so never the service's own port).
-    private func freePort() throws -> UInt16 {
-        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
-        defer { close(descriptor) }
-        var address = loopback(port: 0)
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let result = withUnsafeMutablePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(descriptor, $0, length) == 0 ? getsockname(descriptor, $0, &length) : -1
-            }
-        }
-        guard result == 0 else { throw TestClient.Failure.socket(errno) }
-        return UInt16(bigEndian: address.sin_port)
+    private func freePath() -> String {
+        let path = NSTemporaryDirectory() + "isdb-\(UUID().uuidString.prefix(8)).sock"
+        addTeardownBlock { unlink(path) }
+        return path
     }
 
     /// A request line; `padding` characters of project name bring it to the wanted size.
@@ -214,14 +230,6 @@ final class TCPServerSocketTests: XCTestCase {
     }
 }
 
-private func loopback(port: UInt16) -> sockaddr_in {
-    var address = sockaddr_in()
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_port = port.bigEndian
-    address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
-    return address
-}
-
 /// Blocking line client. Every wait is bounded, so a missing answer fails the test instead of hanging it.
 private final class TestClient {
     enum Failure: Error {
@@ -233,18 +241,18 @@ private final class TestClient {
     private var descriptor: Int32 = -1
     private var buffered = Data()
 
-    init(port: UInt16, receiveBuffer: Int32? = nil) throws {
+    init(path: String, receiveBuffer: Int32? = nil) throws {
+        guard var address = sockaddr_un(path: path) else { throw Failure.socket(ENAMETOOLONG) }
         // The accept loop starts on another thread; retry until it listens.
         for _ in 0..<100 {
-            descriptor = socket(AF_INET, SOCK_STREAM, 0)
+            descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
             set(SO_NOSIGPIPE, Int32(1))
             set(SO_RCVTIMEO, timeval(tv_sec: 5, tv_usec: 0))
             set(SO_SNDTIMEO, timeval(tv_sec: 5, tv_usec: 0))
             if let receiveBuffer = receiveBuffer { set(SO_RCVBUF, receiveBuffer) }
-            var address = loopback(port: port)
             let result = withUnsafePointer(to: &address) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
             if result == 0 { return }

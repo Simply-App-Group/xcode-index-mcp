@@ -270,7 +270,7 @@ final class IndexStoreMCPServiceTests: XCTestCase {
     }
     
     func testTCPServerCreation() {
-        let server = TCPServer(port: 9998)
+        let server = TCPServer(socketPath: "/nonexistent/service.sock", symbolProvider: MockSymbolProvider())
         XCTAssertNotNil(server)
     }
 }

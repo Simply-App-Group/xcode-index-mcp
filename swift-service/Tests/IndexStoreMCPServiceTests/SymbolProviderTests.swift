@@ -7,7 +7,9 @@ final class SymbolProviderTests: XCTestCase {
     // MARK: - Test Factory
     struct Factory {
         static func makeProvider(withMockReader: MockIndexReader? = nil) -> RealSymbolProvider {
-            return RealSymbolProvider(indexReader: withMockReader)
+            // No test here gets as far as opening a database
+            let database = IndexDatabase(directory: URL(fileURLWithPath: "/nonexistent"))
+            return RealSymbolProvider(database: database, indexReader: withMockReader)
         }
         
         static func makeMockReader(projectName: String = "TestProject") -> MockIndexReader {

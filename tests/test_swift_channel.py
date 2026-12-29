@@ -6,7 +6,12 @@ import asyncio
 import json
 import os
 import signal
+import socket
+import stat
 import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -16,15 +21,19 @@ from xcode_index_mcp import server
 
 
 class FakeService:
-    """Speaks the Swift service's protocol on an ephemeral port.
+    """Speaks the Swift service's protocol on the socket that `service` chose for its Swift process.
 
     `spawn` stands in for starting the real binary: it starts a real (idle) child process and,
-    like a new Swift process, begins without a loaded index. `script` holds one behaviour per
+    like a new Swift process, listens on the socket and begins without a loaded index. `script` holds one behaviour per
     coming query; without one, a query is answered correctly. Like the real service, a query
     without a loaded index gets an empty result, not an error.
     """
 
-    def __init__(self):
+    def __init__(self, service):
+        self.service = service
+        self.listens = True
+        self.paths = []
+        self.listeners = []
         self.script = []
         self.load_script = []
         self.requests = []
@@ -34,22 +43,27 @@ class FakeService:
         self.in_flight = 0
         self.overlaps = 0
 
-    async def open(self):
-        self.tcp = await asyncio.start_server(self.client, "127.0.0.1", 0)
-        self.port = self.tcp.sockets[0].getsockname()[1]
-
     async def close(self):
-        self.tcp.close()
+        for listener in self.listeners:
+            (await listener).close()
         for writer in self.connections:
             writer.transport.abort()
         for process in self.processes:
             if process.poll() is None:
                 process.kill()
             process.wait()
+            process.stdin.close()
 
     def spawn(self):
         self.loaded = None
-        process = subprocess.Popen(["/bin/sleep", "600"], preexec_fn=os.setpgrp)
+        directory = self.service._directory
+        self.paths.append((directory.socket_path, directory.database_path))
+        if self.listens:
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(directory.socket_path)  # fails, as in the real service, if the file still exists
+            self.listeners.append(asyncio.ensure_future(asyncio.start_unix_server(self.client, sock=listener)))
+        process = subprocess.Popen(["/bin/sleep", "600"], stdin=subprocess.PIPE, pass_fds=(directory.link,),
+                                   preexec_fn=os.setpgrp)
         self.processes.append(process)
         return process
 
@@ -121,6 +135,14 @@ class FakeService:
     async def wrong_id(self, request, writer):
         writer.write(self.answer({"id": "0", "params": {"pattern": "somebody else's"}}))
 
+    def rejected(self, error, request_id=None):
+        """How the service answers a line it cannot take, with the request's own id by default."""
+        async def behaviour(request, writer):
+            answer = {"id": request["id"] if request_id is None else request_id, "error": error,
+                      "result": {"type": "status", "value": {"available": False, "error": error}}}
+            writer.write(json.dumps(answer).encode() + b"\n")
+        return behaviour
+
     async def answered_twice(self, request, writer):
         writer.write(self.answer(request) * 2)
 
@@ -146,24 +168,40 @@ class FakeService:
         self.crash()
 
 
+async def until(condition, seconds=3):
+    """Whether `condition` becomes true within the time."""
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        await asyncio.sleep(0.01)
+    return condition()
+
+
 class ChannelTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.fake = FakeService()
-        await self.fake.open()
-        # A fresh object instead of the module's singleton: no atexit hook, own port, fake process
-        with mock.patch.multiple(server.SwiftService, _instance=None, _initialized=False), \
-                mock.patch.object(server.atexit, "register"):
-            self.service = server.SwiftService()
-        self.service.host, self.service.port = "127.0.0.1", self.fake.port
-        self.service._spawn_process = self.fake.spawn
+        self.service, self.fake = self.new_server()
         self.patch(server, "swift_service", self.service)
         self.patch(server, "QUERY_TIMEOUT_SECONDS", 0.3)
         self.patch(server, "LOAD_TIMEOUT_SECONDS", 0.3)
         self.patch(server, "START_TIMEOUT_SECONDS", 0.5)
 
-    async def asyncTearDown(self):
-        self.service._discard_session()
-        await self.fake.close()
+    def new_server(self):
+        """A fresh object instead of the module's singleton: no atexit hook, fake process."""
+        with mock.patch.multiple(server.SwiftService, _instance=None, _initialized=False), \
+                mock.patch.object(server.atexit, "register"):
+            service = server.SwiftService()
+        fake = FakeService(service)
+        service._spawn_process = fake.spawn
+        self.addAsyncCleanup(self.end_server, service, fake)
+        return service, fake
+
+    async def end_server(self, service, fake):
+        """What the end of the server process does: its processes and its open files go away."""
+        service._discard_session()
+        await fake.close()
+        if service._directory is not None:
+            directory, service._directory = service._directory, None
+            directory.release()
+            directory.cleaner.wait(timeout=5)
 
     def patch(self, target, name, value):
         patcher = mock.patch.object(target, name, value)
@@ -313,14 +351,14 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.assertFails(self.fake.silent, "no answer to search_pattern within 0.3 seconds"), 5)
 
     async def test_i5_service_that_never_listens_ends_in_an_error(self):
-        self.fake.tcp.close()
+        self.fake.listens = False
         with self.assertRaisesRegex(ToolError, "Failed to connect to Swift service within 0.5 seconds"):
             await asyncio.wait_for(server.load_index("App"), 5)
         self.assertIsNone(self.service.swift_process)
 
     async def test_i5_process_that_exits_at_start_ends_in_an_error(self):
-        self.fake.tcp.close()
-        self.service._spawn_process = lambda: subprocess.Popen(["/usr/bin/false"], preexec_fn=os.setpgrp)
+        self.service._spawn_process = lambda: subprocess.Popen(
+            ["/usr/bin/false"], stdin=subprocess.PIPE, preexec_fn=os.setpgrp)
         with self.assertRaisesRegex(ToolError, "exited with status 1"):
             await asyncio.wait_for(server.load_index("App"), 5)
 
@@ -399,6 +437,106 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await server.load_index("Other")))
         await self.assertCorrect("query")
 
+    # R1: a rejection reaches the caller with its reason
+
+    async def test_r1_rejection_reaches_the_caller_and_keeps_the_session(self):
+        await server.load_index("App")
+        for name, behaviour, text in [
+            ("id unknown to the service", self.fake.rejected("Request too large, limit is 1048576 bytes", ""),
+             "^Swift service error: Request too large, limit is 1048576 bytes$"),
+            ("own id", self.fake.rejected("Invalid request"), "^Swift service error: Invalid request$"),
+        ]:
+            with self.subTest(name):
+                await self.assertFails(behaviour, text)
+                self.assertEqual(len(self.fake.connections), 1)
+
+    async def test_r1_rejection_of_another_request_stays_a_failed_exchange(self):
+        await server.load_index("App")
+        await self.assertFails(self.fake.rejected("Invalid request", "0"), "does not belong")
+        self.assertEqual(len(self.fake.connections), 2)
+
+    async def test_r1_answer_without_id_and_error_is_not_returned(self):
+        await server.load_index("App")
+
+        async def nameless(request, writer):
+            writer.write(self.fake.answer({"id": "", "params": {"pattern": "somebody else's"}}))
+        await self.assertFails(nameless, "does not belong")
+
+    async def test_r1_rejected_load_keeps_the_earlier_project(self):
+        await server.load_index("App")
+        self.fake.load_script = [self.fake.rejected("Request too large", "")]
+        with self.assertRaisesRegex(ToolError, "Request too large"):
+            await server.load_index("Other")
+        await self.assertCorrect("query")
+        self.assertEqual(self.fake.loaded, "App")
+
+    # O1: every server has its own service
+
+    async def test_o1_servers_do_not_influence_each_other(self):
+        other, other_fake = self.new_server()
+
+        async def other_is_right():
+            answer = await other.send_request("search_pattern", {"pattern": "p"})
+            self.assertEqual(answer["value"]["occurrences"], ["hit for p"])
+            self.assertEqual(other_fake.loaded, "Other")
+        await asyncio.gather(server.load_index("App"), other.send_request("is_available", {"projectName": "Other"}))
+        self.assertNotEqual(self.service._directory.path, other._directory.path)
+        await other_is_right()
+        self.assertEqual(self.fake.loaded, "App")
+        await self.assertFails(self.fake.wrong_id, "does not belong")
+        await other_is_right()
+        await self.end_server(self.service, self.fake)
+        await other_is_right()
+        self.assertEqual((len(other_fake.processes), len(other_fake.connections)), (1, 1))
+        self.assertEqual(len([r for r in other_fake.requests if r["method"] == "is_available"]), 1)
+
+    async def test_o6_directory_is_private_and_the_socket_path_fits(self):
+        def check():
+            directory = self.service._directory
+            self.assertEqual(stat.S_IMODE(os.stat(directory.path).st_mode), 0o700)
+            self.assertLessEqual(len(os.fsencode(directory.socket_path)), server.SOCKET_PATH_LIMIT_BYTES)
+        await server.load_index("App")
+        check()
+        await self.end_server(self.service, self.fake)
+        with tempfile.TemporaryDirectory() as base:
+            deep = os.path.join(base, "d" * 100)
+            os.mkdir(deep)
+            with mock.patch.object(tempfile, "tempdir", deep):
+                await server.load_index("App")
+        check()
+
+    # O4, O5: one directory for all services of a server, and none after it
+
+    async def test_o4_restarts_use_the_same_directory(self):
+        await server.load_index("App")
+        for _ in range(10):
+            await self.assertFails(self.fake.garbage, "Failed to decode")
+        self.assertEqual(len(self.fake.processes), 11)
+        self.assertEqual(len(set(self.fake.paths)), 1)
+
+    async def test_o4_directory_is_removed_after_the_last_process_that_used_it(self):
+        await server.load_index("App")
+        directory, self.service._directory = self.service._directory, None
+        os.mkdir(directory.database_path)
+        directory.release()  # the server is gone, its service is not yet
+        with self.assertRaises(subprocess.TimeoutExpired):
+            directory.cleaner.wait(timeout=0.3)
+        self.assertTrue(os.path.isdir(directory.database_path))
+        self.service._discard_session()
+        directory.cleaner.wait(timeout=3)
+        self.assertFalse(os.path.exists(directory.path))
+
+    async def test_o4_missing_directory_is_replaced(self):
+        await server.load_index("App")
+        lost = self.service._directory
+        os.unlink(lost.socket_path)
+        os.rmdir(lost.path)
+        await self.assertCorrect("still connected")
+        self.fake.crash()
+        await self.assertCorrect("after restart")
+        self.assertNotEqual(self.service._directory.path, lost.path)
+        lost.cleaner.wait(timeout=3)
+
     # S1: a signal ends the server and the Swift process at once
 
     class Exited(BaseException):
@@ -474,6 +612,64 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server.os, "_exit", side_effect=self.Exited):
             with self.assertRaises(self.Exited):
                 await server.load_index("App")
+
+
+SERVICE = os.path.join(os.path.dirname(__file__), "../swift-service/.build/debug/IndexStoreMCPService")
+
+
+@unittest.skipUnless(os.path.exists(SERVICE), "the Swift service is not built")
+class ServerEndTest(unittest.IsolatedAsyncioTestCase):
+    """O2 and O4 with real processes: whatever ends the server, its service and its directory go too."""
+
+    # Starts the service without loading an index, reports it and waits for the end of stdin
+    CODE = """
+import asyncio, sys
+from xcode_index_mcp import server
+async def main():
+    try:
+        await server.load_index("NoSuchProject_xyz")
+    except Exception as e:
+        assert "Store path not found" in str(e), e
+    print("READY", server.swift_service.swift_process.pid, server.swift_service._directory.path, flush=True)
+    await asyncio.to_thread(sys.stdin.read)
+asyncio.run(main())
+"""
+
+    async def assertEndsWithTheServer(self, end):
+        process = subprocess.Popen([sys.executable, "-c", self.CODE], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stdin.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        for line in process.stdout:
+            if line.startswith(b"READY"):
+                break
+        _, pid, directory = line.decode().split()
+        self.assertTrue(os.path.exists(os.path.join(directory, "service.sock")))
+        end(process)
+
+        def service_is_gone():
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                return True
+        self.assertTrue(await until(lambda: process.poll() is not None), "the server still runs")
+        if not await until(service_is_gone):
+            os.kill(int(pid), signal.SIGKILL)
+            self.fail("the service outlived its server")
+        self.assertTrue(await until(lambda: not os.path.exists(directory)), "the directory is still there")
+
+    async def test_o2_sigkill(self):
+        await self.assertEndsWithTheServer(lambda process: process.send_signal(signal.SIGKILL))
+
+    async def test_o4_sigterm(self):
+        await self.assertEndsWithTheServer(lambda process: process.send_signal(signal.SIGTERM))
+
+    async def test_o4_sigint(self):
+        await self.assertEndsWithTheServer(lambda process: process.send_signal(signal.SIGINT))
+
+    async def test_o4_end_of_input(self):
+        await self.assertEndsWithTheServer(lambda process: process.stdin.close())
 
 
 if __name__ == "__main__":

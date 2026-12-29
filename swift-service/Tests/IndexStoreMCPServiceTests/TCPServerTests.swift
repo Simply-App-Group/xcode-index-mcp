@@ -6,12 +6,11 @@ final class TCPServerTests: XCTestCase {
     // MARK: - Test Factory
     struct Factory {
         static func makeServer(
-            port: UInt16 = 8080,
             symbolProvider: SymbolProvider? = nil
         ) -> TCPServer {
             return TCPServer(
-                port: port,
-                symbolProvider: symbolProvider ?? RealSymbolProvider()
+                socketPath: "/nonexistent/service.sock",
+                symbolProvider: symbolProvider ?? SymbolProviderTests.Factory.makeProvider()
             )
         }
         

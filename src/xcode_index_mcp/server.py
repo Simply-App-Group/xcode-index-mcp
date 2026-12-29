@@ -4,6 +4,7 @@ import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
 import subprocess
+import tempfile
 from typing import Dict, List, Optional, Any, Union
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -68,10 +69,49 @@ LOAD_TIMEOUT_SECONDS = 300
 
 LOAD_METHOD = "is_available"
 
+DIRECTORY_PREFIX = "xcode-index-mcp-"
+SOCKET_NAME = "service.sock"
+# macOS takes socket paths of up to 104 bytes, including the final NUL.
+SOCKET_PATH_LIMIT_BYTES = 103
+
 
 class SessionIntactError(ToolError):
-    """An error that leaves the session usable: the service itself reported it in a complete,
-    matching answer, or the request was refused before anything was sent."""
+    """An error that leaves the session usable: the service itself reported it in a complete
+    answer to this request, or the request was refused before anything was sent."""
+
+
+class ServerDirectory:
+    """Private directory of this server. It holds the socket and the index database of its Swift service.
+
+    A cleaner process removes it. It waits for the end of a pipe whose write end, `link`, is held
+    only by this server and the services it starts. So it acts once all of them are gone, however
+    they ended (SIGKILL included), and never while one of them could still write here.
+    """
+
+    def __init__(self):
+        base = tempfile.gettempdir()
+        random_part = 8  # what mkdtemp adds to the prefix
+        if len(os.fsencode(os.path.join(base, DIRECTORY_PREFIX, SOCKET_NAME))) + random_part > SOCKET_PATH_LIMIT_BYTES:
+            base = "/tmp"
+        self.path = tempfile.mkdtemp(prefix=DIRECTORY_PREFIX, dir=base)  # mode 0700
+        self.socket_path = os.path.join(self.path, SOCKET_NAME)
+        self.database_path = os.path.join(self.path, "index")
+        wait_end, self.link = os.pipe()
+        try:
+            # Its own session, so that signals to the server's process group do not reach it
+            self.cleaner = subprocess.Popen(
+                ["/bin/sh", "-c", 'read -r _; exec /bin/rm -rf -- "$1"', "sh", self.path],
+                stdin=wait_end, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except BaseException:
+            self.release()
+            os.rmdir(self.path)
+            raise
+        finally:
+            os.close(wait_end)
+
+    def release(self):
+        """Give up the directory. The cleaner removes it as soon as no service holds the link either."""
+        os.close(self.link)
 
 
 class SwiftService:
@@ -80,7 +120,11 @@ class SwiftService:
     Process, connection and loaded index form one session: they are created together and
     discarded together. An exchange that fails in any way discards the whole session, so
     neither a late byte nor abandoned work of the service can reach a later caller. Closing
-    only the socket is not enough: the service dies of SIGPIPE if it is still writing.
+    only the socket is not enough: the service could still be busy with the abandoned request.
+
+    The service belongs to this server alone: it listens in the server's private directory, and it
+    exits when its stdin ends, which only this server holds open. The directory outlives the
+    session, so that the next service continues with the index database of the last one.
 
     `_lock` guards the session: only `send_request` takes it, and the methods it calls run with
     the lock held. `shutdown_now` and `_cleanup` run without it, at shutdown only.
@@ -96,8 +140,7 @@ class SwiftService:
     def __init__(self):
         logger.info("Initialized Swift service object. Not loaded yet.")
         if not SwiftService._initialized:
-            self.host = 'localhost'
-            self.port = 7949
+            self._directory: Optional[ServerDirectory] = None
             self.reader: Optional[asyncio.StreamReader] = None
             self.writer: Optional[asyncio.StreamWriter] = None
             self.swift_process: Optional[subprocess.Popen] = None
@@ -145,11 +188,28 @@ class SwiftService:
         return subprocess.Popen(
             [
                 "./IndexStoreMCPService",
+                self._directory.socket_path,
+                self._directory.database_path,
             ],
             cwd=swift_executable_dir,  # Set the working directory
             env=env,  # Pass the updated environment
+            stdin=subprocess.PIPE,  # Never written to: the service exits when it ends
+            pass_fds=(self._directory.link,),  # Keeps the cleaner waiting while the service runs
             preexec_fn=os.setpgrp  # Create new process group
         )
+
+    def _prepare_directory(self):
+        """Provide the private directory, without the socket file of an earlier service."""
+        if self._directory is not None and not os.path.isdir(self._directory.path):
+            logger.info(f"Directory {self._directory.path} is gone, creating another one")
+            self._directory.release()
+            self._directory = None
+        if self._directory is None:
+            self._directory = ServerDirectory()
+        try:
+            os.unlink(self._directory.socket_path)
+        except FileNotFoundError:
+            pass
 
     def _discard_session(self):
         """Drop connection, process and loaded index. Never awaits, so cancellation cannot interrupt it."""
@@ -170,6 +230,7 @@ class SwiftService:
             except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired) as e:
                 logger.error(f"Killing Swift service process {process.pid}: {e!r}")
         if process.poll() is not None:
+            process.stdin.close()
             self.swift_process = None
 
     def _session_is_usable(self) -> bool:
@@ -193,6 +254,7 @@ class SwiftService:
         logger.info("Starting Swift service")
         self._spawning = True
         try:
+            self._prepare_directory()
             self.swift_process = self._spawn_process()
         finally:
             self._spawning = False
@@ -207,8 +269,8 @@ class SwiftService:
                             "Failed to start Swift service: the process exited with status "
                             f"{self.swift_process.returncode}")
                     try:
-                        self.reader, self.writer = await asyncio.open_connection(
-                            self.host, self.port, limit=RESPONSE_LIMIT_BYTES)
+                        self.reader, self.writer = await asyncio.open_unix_connection(
+                            self._directory.socket_path, limit=RESPONSE_LIMIT_BYTES)
                         logger.info("Connected to Swift service")
                         return
                     except OSError as e:
@@ -223,6 +285,7 @@ class SwiftService:
 
         The handler interrupts the main thread at any point, also while it holds `_lock` or a lock
         inside Popen. So this takes no lock, does not wait for the process and uses no asyncio.
+        The cleaner removes the directory once both processes are gone.
         """
         if self._spawning:
             # The process may exist already, but its pid is not known yet. _ensure_session calls again.
@@ -330,6 +393,10 @@ class SwiftService:
             response = json.loads(line)
         except ValueError as e:
             raise ToolError(f"Failed to decode Swift service response: {str(e)}")
+        if isinstance(response, dict) and response.get("id") == "" and response.get("error"):
+            # The service could not read the id of the line it rejects. It sends one answer per line,
+            # and this request is the only one on the connection without an answer.
+            raise SessionIntactError(f"Swift service error: {response['error']}")
         if not isinstance(response, dict) or response.get("id") != request_id:
             raise ToolError(f"Swift service error: received an answer that does not belong to this {method} request")
 

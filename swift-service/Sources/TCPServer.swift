@@ -56,8 +56,36 @@ private struct RequestID: Decodable {
     let id: String
 }
 
+// MARK: - Link to the parent process
+
+/// Runs `action` on its own thread as soon as nobody holds the other end of the pipe `descriptor` open.
+/// The kernel closes that end when its owner ends in any way, SIGKILL included. Works too if that was before the call.
+func onEndOfInput(of descriptor: Int32, _ action: @escaping () -> Void) {
+    Thread.detachNewThread {
+        var byte: UInt8 = 0
+        var count: Int
+        repeat {
+            count = read(descriptor, &byte, 1)
+        } while count > 0 || (count < 0 && errno == EINTR)
+        action()
+    }
+}
+
+extension sockaddr_un {
+    /// Address of a Unix domain socket; nil if `path` does not fit, instead of a cut-off path.
+    init?(path: String) {
+        self.init()
+        let bytes = Array(path.utf8)
+        // The last byte stays 0.
+        guard bytes.count < MemoryLayout.size(ofValue: sun_path) else { return nil }
+        sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &sun_path) { $0.copyBytes(from: bytes) }
+    }
+}
+
 // MARK: - Server written in Swift that listens for MCP requests and responds with MCP responses
 
+/// Listens on a Unix domain socket. Who may connect is decided by the permissions of the socket's directory.
 class TCPServer {
     /// Longest accepted request line, without its newline. Real requests hold a path (at most 1024 bytes
     /// on macOS), a USR or a search pattern, so 1 MiB is far above any of them and still bounds the
@@ -65,18 +93,20 @@ class TCPServer {
     static let maxRequestBytes = 1 << 20
 
     private let symbolProvider: SymbolProvider
-    private let port: UInt16
-    
-    init(port: UInt16, symbolProvider: SymbolProvider = RealSymbolProvider()) {
-        self.port = port
+    private let socketPath: String
+
+    init(socketPath: String, symbolProvider: SymbolProvider) {
+        self.socketPath = socketPath
         self.symbolProvider = symbolProvider
     }
-    
+
     func start() {
         let queue = DispatchQueue(label: "com.indexstore.mcp")
-        
+
         queue.async {
             self.runServer()
+            // It only returns if it cannot listen. Then nobody could ever reach this process.
+            exit(EXIT_FAILURE)
         }
         
         // Keep main thread running
@@ -90,7 +120,7 @@ class TCPServer {
             return
         }
         
-        print("Server listening on port \(port)")
+        print("Server listening on \(socketPath)")
         
         while true {
             guard let clientSocket = accept(serverSocket) else {
@@ -105,21 +135,18 @@ class TCPServer {
     }
     
     private func createServerSocket() -> Int32? {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard let addr = sockaddr_un(path: socketPath) else {
+            print("Socket path is too long: \(socketPath)")
+            return nil
+        }
+
+        let sock = socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else {
             print("Failed to create socket")
             return nil
         }
-        
-        var value: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &value, socklen_t(MemoryLayout<Int32>.size))
-        
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
-        
-        let addrSize = socklen_t(MemoryLayout<sockaddr_in>.size)
+
+        let addrSize = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bindResult = withUnsafePointer(to: addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
                 Darwin.bind(sock, ptr, addrSize)
@@ -127,7 +154,7 @@ class TCPServer {
         }
         
         guard bindResult == 0 else {
-            print("Failed to bind socket. Bind result: \(bindResult)")
+            print("Failed to bind socket \(socketPath): \(String(cString: strerror(errno)))")
             close(sock)
             return nil
         }
@@ -142,15 +169,8 @@ class TCPServer {
     }
     
     private func accept(_ serverSocket: Int32) -> Int32? {
-        var addr = sockaddr_in()
-        var addrSize = socklen_t(MemoryLayout<sockaddr_in>.size)
-        
-        let clientSocket = withUnsafeMutablePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                Darwin.accept(serverSocket, ptr, &addrSize)
-            }
-        }
-        
+        let clientSocket = Darwin.accept(serverSocket, nil, nil)
+
         guard clientSocket >= 0 else {
             print("Failed to accept client connection")
             return nil
