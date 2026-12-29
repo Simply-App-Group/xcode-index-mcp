@@ -5,7 +5,7 @@ import logging
 from logging.handlers import TimedRotatingFileHandler
 import subprocess
 import tempfile
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Tuple, Union
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 import os
@@ -146,8 +146,9 @@ class SwiftService:
             self.swift_process: Optional[subprocess.Popen] = None
             self._lock = asyncio.Lock()
             self._request_ids = itertools.count(1)
-            # Last project load_index loaded; survives the session, so a new one can load it again
-            self._project: Optional[str] = None
+            # Last project load_index loaded, with the index store the service found for it. It survives
+            # the session, so that a new one can open the same store again
+            self._project: Optional[Tuple[str, Optional[str]]] = None
             # Whether the service confirmed `_project` on the current connection
             self._index_loaded = False
             # A signal that arrives while a process is being created is handled right afterwards
@@ -184,19 +185,24 @@ class SwiftService:
         env["PATH"] = f"{swift_executable_dir}:{env.get('PATH', '')}"
         logger.info(f"Starting Swift service with executable at: {swift_executable_dir}")
 
-        # Start the Swift MCP service with a new process group
-        return subprocess.Popen(
-            [
-                "./IndexStoreMCPService",
-                self._directory.socket_path,
-                self._directory.database_path,
-            ],
-            cwd=swift_executable_dir,  # Set the working directory
-            env=env,  # Pass the updated environment
-            stdin=subprocess.PIPE,  # Never written to: the service exits when it ends
-            pass_fds=(self._directory.link,),  # Keeps the cleaner waiting while the service runs
-            preexec_fn=os.setpgrp  # Create new process group
-        )
+        # Neither output of the service may go to a pipe: it would block once nobody reads there, and
+        # this server's own stderr belongs to a client that may not. stdout is only debug output.
+        with open(log_file, "ab") as log:
+            # Start the Swift MCP service with a new process group
+            return subprocess.Popen(
+                [
+                    "./IndexStoreMCPService",
+                    self._directory.socket_path,
+                    self._directory.database_path,
+                ],
+                cwd=swift_executable_dir,  # Set the working directory
+                env=env,  # Pass the updated environment
+                stdin=subprocess.PIPE,  # Never written to: the service exits when it ends
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                pass_fds=(self._directory.link,),  # Keeps the cleaner waiting while the service runs
+                preexec_fn=os.setpgrp  # Create new process group
+            )
 
     def _prepare_directory(self):
         """Provide the private directory, without the socket file of an earlier service."""
@@ -326,19 +332,31 @@ class SwiftService:
             logger.error(f"Swift service error: {str(e)}")
             raise ToolError(f"Swift service error: {str(e)}")
 
-    async def _load(self, project: str) -> Dict[str, Any]:
-        """Load a project's index and remember the project for later sessions."""
+    async def _load(self, project: str, store_path: Optional[str] = None) -> Dict[str, Any]:
+        """Load a project's index and remember the project for later sessions. With `store_path`
+        exactly this index store is opened, else the service looks for one by the project's name."""
         # Forgotten until the outcome is known: after a timeout nobody can say which index the
         # service holds, so queries must ask for load_index instead of using the earlier project.
         previous, self._project, self._index_loaded = self._project, None, False
-        await self._ensure_session()
+        params = {"projectName": project}
+        if store_path is not None:
+            params["storePath"] = store_path
         try:
-            result = await self._exchange(LOAD_METHOD, {"projectName": project}, LOAD_TIMEOUT_SECONDS)
+            await self._ensure_session()
+            result = await self._exchange(LOAD_METHOD, params, LOAD_TIMEOUT_SECONDS)
+            if result["value"].get("needsNewProcess"):
+                # A service process opens only one store. This one holds another
+                self._discard_session()
+                await self._ensure_session()
+                result = await self._exchange(LOAD_METHOD, params, LOAD_TIMEOUT_SECONDS)
         except SessionIntactError:
             self._project = previous
             raise
-        if result["value"]["available"]:
-            self._project = project
+        status = result["value"]
+        if status["available"]:
+            if store_path is not None and status.get("storePath") != store_path:
+                raise ToolError("Swift service error: the service opened another index store than requested")
+            self._project = (project, status.get("storePath"))
             self._index_loaded = True
         else:
             self._project = previous
@@ -351,15 +369,21 @@ class SwiftService:
         await self._ensure_session()
         if not self._index_loaded:
             # The service answers queries without an index with an empty result, not an error
-            project = self._project
+            loaded = self._project
+            project, store_path = loaded
+            if store_path is None:
+                # Looking the name up again could find another index than the caller loaded
+                raise SessionIntactError(
+                    f"The index for project '{project}' is not known exactly after a restart of the "
+                    "Swift service, call load_index.")
             try:
-                await self._load(project)
+                await self._load(project, store_path)
             except SessionIntactError as e:
                 raise SessionIntactError(
                     f"The index for project '{project}' could not be loaded again after a restart of the "
                     f"Swift service, call load_index: {e}")
             finally:
-                self._project = project
+                self._project = loaded
             if not self._index_loaded:
                 raise SessionIntactError(
                     f"The index for project '{project}' is not available, call load_index.")

@@ -5,9 +5,12 @@ import IndexStoreDB
 /// This layer acts as an adapter between the IndexReader's native types and the network-serializable types.
 protocol SymbolProvider {
     /// Checks if the index service is available for the given project.
-    /// - Parameter projectName: The name of the project to check availability for
+    /// - Parameters:
+    ///   - projectName: The name of the project to check availability for
+    ///   - storePath: The index store an earlier answer reported for the project. If given, exactly this
+    ///     store is opened and the name is not looked up again.
     /// - Returns: A ServiceStatus object indicating if the service is available and any error messages
-    func isAvailable(projectName: String) -> ServiceStatus
+    func isAvailable(projectName: String, storePath: String?) -> ServiceStatus
     
     /// Retrieves all symbol occurrences at a specific location in a file.
     /// Converts IndexReader's SymbolOccurrence to wire-serializable CodableSymbol.
@@ -32,7 +35,13 @@ protocol SymbolProvider {
     ///   - options: Array of search option strings (e.g., "anchorStart", "ignoreCase")
     /// - Returns: A PatternSearchResults object containing the serializable occurrences and search parameters
     func findCanonicalOccurrences(pattern: String, options: [String]) -> PatternSearchResults
-} 
+}
+
+extension SymbolProvider {
+    func isAvailable(projectName: String) -> ServiceStatus {
+        isAvailable(projectName: projectName, storePath: nil)
+    }
+}
 
 /// The index database directory of one MCP server. It outlives the service process, which the server may
 /// kill at any moment, so that the next process continues with the database instead of building it again.
@@ -42,6 +51,9 @@ struct IndexDatabase {
 
     /// Returns the path at which to open the database of the index store at `storePath`.
     /// Deletes every other database, so there is never more than one.
+    ///
+    /// Moves and deletes what it finds, so it may only be called before this process has opened a database.
+    /// Then everything here was left by an earlier process, which is dead.
     func prepare(storePath: String) throws -> String {
         let fileManager = FileManager.default
         // A store that cannot be identified gets a database that no later process takes for its own.
@@ -94,23 +106,38 @@ struct IndexDatabase {
 }
 
 class RealSymbolProvider: SymbolProvider {
+    typealias OpenIndex = (_ storePath: String, _ databasePath: String, _ projectName: String) throws -> IndexReader
+
     private let database: IndexDatabase
+    private let derivedDataURL: URL
+    private let openIndex: OpenIndex
     private var reader: IndexReader?
+    /// The store this process has opened or tried to open. Set once, and never opened a second time.
+    private var openedStore: String?
+    /// Held while a store is chosen and opened, so that two connections cannot open two.
+    private let openLock = NSLock()
     static var libIndexStore: String {
         XcodePath.installPath
             .appendingPathComponent("Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libIndexStore.dylib")
             .path
     }
-    private let homeRelativeDerivedDataPath = "/Library/Developer/Xcode/DerivedData"
-    
-    init(database: IndexDatabase, indexReader: IndexReader? = nil) {
+    static let userDerivedDataURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Developer/Xcode/DerivedData")
+
+    init(
+        database: IndexDatabase,
+        indexReader: IndexReader? = nil,
+        derivedDataURL: URL = RealSymbolProvider.userDerivedDataURL,
+        openIndex: @escaping OpenIndex = RealSymbolProvider.openIndexStore
+    ) {
         self.database = database
         self.reader = indexReader
+        self.derivedDataURL = derivedDataURL
+        self.openIndex = openIndex
     }
-    
+
     private func findStorePath(projectName: String) -> String? {
         let fileManager = FileManager.default
-        let derivedDataURL = fileManager.homeDirectoryForCurrentUser.appendingPathComponent(homeRelativeDerivedDataPath)
         print(derivedDataURL)
         guard let contents = try? fileManager.contentsOfDirectory(at: derivedDataURL, includingPropertiesForKeys: nil) else {
             return nil
@@ -121,46 +148,64 @@ class RealSymbolProvider: SymbolProvider {
             .first
     }
     
-    func isAvailable(projectName: String) -> ServiceStatus {
-        if reader == nil || reader?.projectName != projectName {
-            guard let storePath = findStorePath(projectName: projectName) else {
-                print("Store path not found")
-                return ServiceStatus(available: false, error: "Store path not found for project: \(projectName)")
-            }
-            
-            do {
-                // Closes the previous project's database, which `prepare` deletes. If this load fails, the
-                // server asks for the previous project again before its next query.
-                reader = nil
-                let databasePath = try database.prepare(storePath: storePath)
-                print(RealSymbolProvider.libIndexStore)
-                let library = try IndexStoreLibrary(dylibPath: RealSymbolProvider.libIndexStore)
-                let indexStore = try IndexStoreDB(
-                    storePath: storePath,
-                    databasePath: databasePath,
-                    library: library
-                )
-                print("Initializing index reader")
-                reader = RealIndexReader(
-                    indexStore: indexStore, 
-                    projectName: projectName
-                )
-                print("Done initializing index reader")
-            } catch let error {
-                print("Failed to initialize index reader: \(error)")
-                return ServiceStatus(available: false, error: "Failed to initialize index reader: \(error)")
-            }
+    private static func openIndexStore(
+        storePath: String, databasePath: String, projectName: String
+    ) throws -> IndexReader {
+        print(RealSymbolProvider.libIndexStore)
+        let library = try IndexStoreLibrary(dylibPath: RealSymbolProvider.libIndexStore)
+        let indexStore = try IndexStoreDB(
+            storePath: storePath,
+            databasePath: databasePath,
+            library: library
+        )
+        print("Initializing index reader")
+        return RealIndexReader(
+            indexStore: indexStore,
+            projectName: projectName
+        )
+    }
+
+    func isAvailable(projectName: String, storePath knownStore: String?) -> ServiceStatus {
+        openLock.lock()
+        defer { openLock.unlock() }
+
+        if knownStore == nil, let reader = reader, reader.projectName == projectName {
+            return status(of: reader)
         }
-        
-        guard let reader = reader else {
-            return ServiceStatus(available: false, error: "Index reader is nil after initialization")
+        if let knownStore = knownStore, !FileManager.default.fileExists(atPath: knownStore) {
+            return ServiceStatus(available: false, error: "Index store no longer exists: \(knownStore)")
         }
-        
+        guard let storePath = knownStore ?? findStorePath(projectName: projectName) else {
+            print("Store path not found")
+            return ServiceStatus(available: false, error: "Store path not found for project: \(projectName)")
+        }
+
+        // A process opens one database, once. IndexStoreDB can go on using a database after the last reference
+        // to it here is gone, and nothing tells when it is done. So another store needs another process.
+        if let openedStore = openedStore {
+            guard openedStore == storePath, let reader = reader else {
+                return ServiceStatus(available: false, needsNewProcess: true)
+            }
+            return status(of: reader)
+        }
+        openedStore = storePath
+        do {
+            let reader = try openIndex(storePath, database.prepare(storePath: storePath), projectName)
+            self.reader = reader
+            print("Done initializing index reader")
+            return status(of: reader)
+        } catch let error {
+            print("Failed to initialize index reader: \(error)")
+            return ServiceStatus(available: false, error: "Failed to initialize index reader: \(error)")
+        }
+    }
+
+    private func status(of reader: IndexReader) -> ServiceStatus {
         let status: ReaderStatus = reader.isAvailable()
-        
+
         switch status {
         case .available:
-            return ServiceStatus(available: true, error: nil)
+            return ServiceStatus(available: true, error: nil, storePath: openedStore)
         case .loading:
             return ServiceStatus(available: false, error: "Index is still loading")
         case .unavailable:

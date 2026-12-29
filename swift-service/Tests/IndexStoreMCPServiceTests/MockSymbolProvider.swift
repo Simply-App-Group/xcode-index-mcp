@@ -7,7 +7,10 @@ class MockSymbolProvider: SymbolProvider {
     var getOccurrencesResult: OccurrenceResults = OccurrenceResults(occurrences: [], usr: "", roles: [])
     var findCanonicalOccurrencesResult: PatternSearchResults = PatternSearchResults(occurrences: [], pattern: "", searchOptions: [])
     
-    func isAvailable(projectName: String) -> ServiceStatus {
+    var requestedStorePath: String?
+
+    func isAvailable(projectName: String, storePath: String?) -> ServiceStatus {
+        requestedStorePath = storePath
         return isAvailableResult
     }
     

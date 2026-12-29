@@ -40,6 +40,9 @@ class FakeService:
         self.processes = []
         self.connections = []
         self.loaded = None
+        self.opened = None  # the index store this process holds; like the real one, it opens only one
+        self.found = {}  # project name -> store that a search by name finds now, if not the usual one
+        self.deleted = set()
         self.in_flight = 0
         self.overlaps = 0
 
@@ -55,7 +58,7 @@ class FakeService:
             process.stdin.close()
 
     def spawn(self):
-        self.loaded = None
+        self.loaded = self.opened = None
         directory = self.service._directory
         self.paths.append((directory.socket_path, directory.database_path))
         if self.listens:
@@ -103,14 +106,22 @@ class FakeService:
 
     async def load(self, request, writer):
         name = request["params"]["projectName"]
-        if name.startswith("Unknown"):
+        store = request["params"].get("storePath")
+        error = None
+        if store in self.deleted:
+            error = f"Index store no longer exists: {store}"
+        elif name.startswith("Unknown"):
             error = f"Store path not found for project: {name}"
-            answer = {"id": request["id"], "error": error,
-                      "result": {"type": "status", "value": {"available": False, "error": error}}}
+        store = store or self.found.get(name, f"/DerivedData/{name}")
+        if error:
+            status = {"available": False, "error": error}
+        elif self.opened not in (None, store):
+            status = {"available": False, "needsNewProcess": True}
         else:
-            self.loaded = name
-            answer = {"id": request["id"], "result": {"type": "status", "value": {"available": True}}}
-        writer.write(json.dumps(answer).encode() + b"\n")
+            self.opened, self.loaded = store, name
+            status = {"available": True, "storePath": store}
+        answer = {"id": request["id"], "result": {"type": "status", "value": status}}
+        writer.write(json.dumps(answer | ({"error": error} if error else {})).encode() + b"\n")
 
     async def correct(self, request, writer):
         await asyncio.sleep(0)
@@ -402,7 +413,8 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
         self.fake.requests.clear()
         await self.assertCorrect("query")
         self.assertEqual([(r["method"], r["params"]) for r in self.fake.requests],
-                         [("is_available", {"projectName": "App"}), ("search_pattern", {"pattern": "query"})])
+                         [("is_available", {"projectName": "App", "storePath": "/DerivedData/App"}),
+                          ("search_pattern", {"pattern": "query"})])
 
     async def test_i7_failed_reload_is_an_error_and_is_tried_again(self):
         await server.load_index("App")
@@ -469,6 +481,70 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
             await server.load_index("Other")
         await self.assertCorrect("query")
         self.assertEqual(self.fake.loaded, "App")
+
+    # P2: a reload opens the store the caller loaded, whatever its name finds now
+
+    async def test_p2_reload_opens_the_same_store(self):
+        await server.load_index("App")
+        self.fake.found["App"] = "/DerivedData/App-second-checkout"
+        self.fake.crash()
+        await self.assertCorrect("query")
+        self.assertEqual(self.fake.opened, "/DerivedData/App")
+        # An explicit load_index searches by name, as before
+        self.fake.crash()
+        await server.load_index("App")
+        self.fake.crash()
+        await self.assertCorrect("query")
+        self.assertEqual(self.fake.opened, "/DerivedData/App-second-checkout")
+
+    async def test_p2_deleted_store_asks_for_load_index(self):
+        await server.load_index("App")
+        self.fake.found["App"] = "/DerivedData/App-second-checkout"
+        self.fake.deleted.add("/DerivedData/App")
+        self.fake.crash()
+        for _ in range(2):
+            with self.assertRaisesRegex(ToolError, "call load_index: .*no longer exists: /DerivedData/App$"):
+                await self.search("query")
+        await server.load_index("App")
+        await self.assertCorrect("query")
+
+    async def test_p2_reload_is_refused_without_the_same_store(self):
+        def reporting(status):
+            async def behaviour(request, writer):
+                self.fake.loaded = "App"
+                answer = {"id": request["id"], "result": {"type": "status", "value": {"available": True} | status}}
+                writer.write(json.dumps(answer).encode() + b"\n")
+            return behaviour
+        self.fake.load_script = [reporting({})]
+        await server.load_index("App")
+        await self.assertCorrect("same session")
+        self.fake.crash()
+        with self.assertRaisesRegex(ToolError, "not known exactly .*call load_index"):
+            await self.search("query")
+        await server.load_index("App")
+        self.fake.crash()
+        self.fake.load_script = [reporting({"storePath": "/DerivedData/Other"})]
+        with self.assertRaisesRegex(ToolError, "another index store"):
+            await self.search("query")
+        await self.assertCorrect("query")
+
+    # P3: a service process opens one store
+
+    async def test_p3_another_store_gets_a_new_process(self):
+        for i, name in enumerate(["App", "Other", "App"]):
+            self.assertTrue(await server.load_index(name))
+            await self.assertCorrect("query")
+            self.assertEqual((self.fake.loaded, len(self.fake.processes)), (name, i + 1))
+        self.assertEqual(len(set(self.fake.paths)), 1)
+
+    async def test_p3_second_name_and_refused_name_keep_the_process(self):
+        self.fake.found["AppAlias"] = "/DerivedData/App"
+        await server.load_index("App")
+        await server.load_index("AppAlias")
+        with self.assertRaises(ToolError):
+            await server.load_index("Unknown")
+        await self.assertCorrect("query")
+        self.assertEqual(len(self.fake.processes), 1)
 
     # O1: every server has its own service
 
@@ -615,6 +691,36 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
 
 
 SERVICE = os.path.join(os.path.dirname(__file__), "../swift-service/.build/debug/IndexStoreMCPService")
+
+
+@unittest.skipUnless(os.path.exists(SERVICE), "the Swift service is not built")
+class ServiceOutputTest(unittest.TestCase):
+    """P1 with real processes: the service must not block on output that nobody reads."""
+
+    CODE = """
+import asyncio
+from xcode_index_mcp import server
+server.LOAD_TIMEOUT_SECONDS = 3
+async def main():
+    for _ in range(1000):
+        try:
+            await server.load_index("NoSuchProject_xyz")
+        except Exception as e:
+            assert "Store path not found" in str(e), e
+asyncio.run(main())
+"""
+
+    def test_p1_service_works_while_nobody_reads_the_servers_output(self):
+        unread, output = os.pipe()
+        self.addCleanup(os.close, unread)
+        try:
+            process = subprocess.Popen([sys.executable, "-c", self.CODE], stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=output)
+        finally:
+            os.close(output)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.wait(timeout=30), 0)
 
 
 @unittest.skipUnless(os.path.exists(SERVICE), "the Swift service is not built")

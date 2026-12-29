@@ -51,10 +51,16 @@ struct CodableOccurrence: Codable {
 struct ServiceStatus: Codable {
     let available: Bool
     let error: String?
-    
-    init(available: Bool, error: String? = nil) {
+    /// The index store that is open, so that the client can ask for exactly this one again.
+    let storePath: String?
+    /// True if only a new service process can open the requested store. Nothing has changed in this one.
+    let needsNewProcess: Bool?
+
+    init(available: Bool, error: String? = nil, storePath: String? = nil, needsNewProcess: Bool? = nil) {
         self.available = available
         self.error = error
+        self.storePath = storePath
+        self.needsNewProcess = needsNewProcess
     }
 }
 

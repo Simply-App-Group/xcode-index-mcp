@@ -116,7 +116,6 @@ class TCPServer {
     /// Accept loop; never returns once listening. Internal so that tests can run it off the main thread.
     func runServer() {
         guard let serverSocket = createServerSocket() else {
-            print("Failed to create server socket")
             return
         }
         
@@ -134,15 +133,20 @@ class TCPServer {
         }
     }
     
+    /// For the reason why this process ends. The MCP server keeps stderr; stdout is only for debugging by hand.
+    private func reportFailure(_ message: String) {
+        fputs("IndexStoreMCPService: \(message)\n", stderr)
+    }
+
     private func createServerSocket() -> Int32? {
         guard let addr = sockaddr_un(path: socketPath) else {
-            print("Socket path is too long: \(socketPath)")
+            reportFailure("Socket path is too long: \(socketPath)")
             return nil
         }
 
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else {
-            print("Failed to create socket")
+            reportFailure("Failed to create socket: \(String(cString: strerror(errno)))")
             return nil
         }
 
@@ -154,13 +158,13 @@ class TCPServer {
         }
         
         guard bindResult == 0 else {
-            print("Failed to bind socket \(socketPath): \(String(cString: strerror(errno)))")
+            reportFailure("Failed to bind socket \(socketPath): \(String(cString: strerror(errno)))")
             close(sock)
             return nil
         }
         
         guard listen(sock, 5) == 0 else {
-            print("Failed to listen on socket")
+            reportFailure("Failed to listen on socket: \(String(cString: strerror(errno)))")
             close(sock)
             return nil
         }
@@ -288,7 +292,7 @@ class TCPServer {
                     error: "Missing projectName parameter"
                 )
             }
-            let status = symbolProvider.isAvailable(projectName: projectName)
+            let status = symbolProvider.isAvailable(projectName: projectName, storePath: request.params["storePath"])
             return MCPResponse(id: request.id, result: .status(status), error: status.error)
             
         case "symbol_occurrences":
